@@ -50,6 +50,7 @@ try:  # pragma: no cover - phụ thuộc cách nạp
     from . import oa_media as _media
     from . import oa_webhook as _hook
     from . import oa_tools as _tools
+    from . import oa_send_alert as _alert
     from . import outbound_scrub as _scrub
     from .oa_window import ConsultationWindow
 except Exception:  # pragma: no cover
@@ -71,6 +72,7 @@ except Exception:  # pragma: no cover
     _hook = _load("zalo_oa_webhook", "oa_webhook.py")
     _scrub = _load("zalo_oa_outbound_scrub", "outbound_scrub.py")
     _tools = _load("zalo_oa_tools", "oa_tools.py")
+    _alert = _load("zalo_oa_send_alert", "oa_send_alert.py")
     ConsultationWindow = _load("zalo_oa_window", "oa_window.py").ConsultationWindow
 
 _classify_outbound = _msgfilter.classify
@@ -246,6 +248,8 @@ class ZaloOaAdapter(BasePlatformAdapter):
         # Giữ tham chiếu task đang chạy: asyncio chỉ giữ weakref, task không
         # ai cầm có thể bị GC nuốt giữa chừng.
         self._tasks: set = set()
+        # Tin cuối của khách + chống báo trùng cho cảnh báo gửi hỏng.
+        self._alerts = _alert.AlertLedger()
 
     @property
     def name(self) -> str:
@@ -443,7 +447,10 @@ class ZaloOaAdapter(BasePlatformAdapter):
             logger.info(f"[zalo-oa] người dùng {msg.user_id} vừa quan tâm OA")
             if self.welcome_message:
                 # Quan tâm OA cho phép gửi lời chào NGAY — cửa sổ 48h vừa mở.
-                await self.send(msg.user_id, self.welcome_message)
+                # Lời chào không trả lời tin nào của khách → hỏng thì không báo.
+                await self.send(
+                    msg.user_id, self.welcome_message, metadata={_alert.NO_ALERT: True}
+                )
         elif msg.event_name == "unfollow":
             logger.info(f"[zalo-oa] người dùng {msg.user_id} bỏ quan tâm OA")
         elif msg.event_name == "user_submit_info":
@@ -461,7 +468,8 @@ class ZaloOaAdapter(BasePlatformAdapter):
             }
         self._maint_notified[user_id] = now
         try:
-            await self.send(user_id, _maintenance_message())
+            # Bảo trì là chủ OA cố ý tắt bot — câu báo hỏng thì không báo trực.
+            await self.send(user_id, _maintenance_message(), metadata={_alert.NO_ALERT: True})
         except Exception as e:
             logger.warning(f"[zalo-oa] gửi thông báo bảo trì lỗi: {e}")
 
@@ -498,6 +506,10 @@ class ZaloOaAdapter(BasePlatformAdapter):
 
         if not text and not media_urls:
             return
+        # Tin cuối của khách — cảnh báo gửi hỏng cần nói được khách hỏi gì.
+        self._alerts.note_inbound(
+            msg.user_id, _alert.inbound_summary(msg.event_name, msg.media_kind, msg.text)
+        )
 
         profile = await self._user_profile(msg.user_id)
         user_name = profile.get("display_name") or f"zalo-oa:{msg.user_id}"
@@ -596,17 +608,23 @@ class ZaloOaAdapter(BasePlatformAdapter):
 
         blocked = self._check_window(chat_id)
         if blocked is not None:
+            # Chặn theo chính sách nhưng khách vẫn bị bỏ lửng → vẫn báo trực.
+            self._on_send_failed(chat_id, blocked.error, content, metadata)
             return blocked
 
         quote_id = reply_to or None
         first: Optional[SendResult] = None
         for chunk in split_message(content, self.max_message_length):
+            quoted = bool(quote_id)
             result = await self._send_text_with_retry(str(chat_id), chunk, quote_id)
             quote_id = None  # chỉ tin đầu trích dẫn, các tin sau nối tiếp
             if first is None:
                 first = result
             if not result.success:
+                self._on_send_failed(chat_id, result.error, content, metadata, quote_thu=quoted)
                 return result
+        # Bản gửi lại (vd text thuần của gateway) đã tới khách → huỷ cảnh báo chờ.
+        self._alerts.cancel_pending(str(chat_id))
         return first or SendResult(success=False, error="no chunks sent")
 
     async def _send_text_with_retry(
@@ -637,6 +655,129 @@ class ZaloOaAdapter(BasePlatformAdapter):
                 return SendResult(success=False, error=str(e))
         return SendResult(success=False, error=f"hết lượt thử: {last_err}")
 
+    # ── cảnh báo gửi hỏng (xem oa_send_alert.py) ─────────────────────────
+    def _on_send_failed(
+        self,
+        chat_id: str,
+        error: Any,
+        reply_text: str,
+        metadata: Optional[Dict[str, Any]],
+        *,
+        quote_thu: bool = False,
+    ) -> None:
+        """Tin cho khách hỏng hẳn: log một dòng để dò nguyên nhân, rồi hẹn báo
+        người trực (chạy nền). Không bao giờ ném lỗi ra đường gửi."""
+        try:
+            cid = str(chat_id)
+            code, msg = _alert.parse_send_error(error)
+            suppressed = isinstance(metadata, dict) and bool(metadata.get(_alert.NO_ALERT))
+            targets: List[Any] = []
+            if not self._is_owner_chat(cid) and not suppressed and self._alerts.can_alert(cid):
+                targets = _alert.resolve_targets(os.getenv("ZALO_OA_ALERT_TO"), self.owner_uid)
+            # Không ghi chữ của khách vào log — chỉ mã/thông điệp lỗi của Zalo.
+            logger.warning(
+                "[zalo-oa] gửi hỏng chat=%s code=%s msg=%s quote_thu=%s kenh_bao=%s",
+                _alert.mask_uid(cid),
+                code if code is not None else "-",
+                msg,
+                quote_thu,
+                targets[0][0] if targets else "none",
+            )
+            if not targets:
+                return
+            task = asyncio.get_running_loop().create_task(
+                self._send_alert(
+                    cid, targets, error, reply_text, time.time(), self._alerts.last_inbound(cid)
+                )
+            )
+            self._alerts.pending[cid] = task
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+        except Exception:
+            logger.warning("[zalo-oa] dựng cảnh báo gửi hỏng lỗi", exc_info=True)
+
+    async def _send_alert(
+        self,
+        cid: str,
+        targets: List[Any],
+        error: Any,
+        reply_text: str,
+        failed_at: float,
+        customer_text: str,
+    ) -> None:
+        """Chờ gateway gửi lại; vẫn hỏng thì báo qua kênh đầu tiên nhận được."""
+        me = asyncio.current_task()
+        try:
+            await asyncio.sleep(_alert.ALERT_GRACE_S)
+        except asyncio.CancelledError:
+            return  # bản gửi lại đã tới khách — khỏi báo
+        finally:
+            if self._alerts.pending.get(cid) is me:
+                self._alerts.pending.pop(cid, None)
+        self._alerts.mark_alerted(cid)
+        try:
+            text = _alert.format_alert(
+                oa_name=str(getattr(self.client, "oa_name", "") or ""),
+                customer_name=await self._alert_customer_name(cid),
+                chat_id=cid,
+                failed_at=failed_at,
+                error=error,
+                customer_text=customer_text,
+                reply_text=reply_text,
+            )
+            for label, target_adapter, target_chat in targets:
+                try:
+                    if target_adapter is None:
+                        # Chat của chủ OA không bao giờ sinh cảnh báo; NO_ALERT
+                        # chặn thêm một lớp cho chắc — không đệ quy.
+                        result = await self.send(
+                            target_chat, text, metadata={_alert.NO_ALERT: True}
+                        )
+                    else:
+                        result = await target_adapter.send(chat_id=target_chat, content=text)
+                except Exception as e:
+                    logger.warning(f"[zalo-oa] báo người trực qua {label} lỗi: {e}")
+                    continue
+                if _alert.delivered(result):
+                    logger.info(
+                        f"[zalo-oa] đã báo người trực qua {label} (chat={_alert.mask_uid(cid)})"
+                    )
+                    return
+                logger.warning(
+                    f"[zalo-oa] báo người trực qua {label} không tới: "
+                    f"{getattr(result, 'error', None) or getattr(result, 'raw_response', None)}"
+                )
+            logger.warning(
+                f"[zalo-oa] KHÔNG báo được người trực cho chat={_alert.mask_uid(cid)}"
+            )
+        except Exception:
+            logger.warning("[zalo-oa] gửi cảnh báo gửi hỏng lỗi", exc_info=True)
+
+    async def _alert_customer_name(self, cid: str) -> str:
+        """Tên hiển thị, cố gắng hết sức: không có trong cache thì hỏi Zalo
+        nhưng chỉ chờ ngắn — tên không bao giờ được giữ chân cảnh báo."""
+        profile = self._profile_cache.get(cid)
+        if profile is None:
+            try:
+                profile = await asyncio.wait_for(self._user_profile(cid), timeout=5.0)
+            except Exception:
+                profile = {}
+        return str((profile or {}).get("display_name") or "").strip()
+
+    def _after_attachment(
+        self,
+        chat_id: str,
+        result: SendResult,
+        what: str,
+        metadata: Optional[Dict[str, Any]],
+    ) -> SendResult:
+        """Đính kèm do gateway gửi (ảnh/tệp trong câu trả lời) hỏng → báo trực.
+        Tool oa_send_* gọi thẳng ``_send_attachment`` nên không qua đây: agent
+        nhận lỗi và tự trả lời khách bằng chữ."""
+        if not result.success:
+            self._on_send_failed(chat_id, result.error, what, metadata)
+        return result
+
     async def send_image_file(
         self,
         chat_id: str,
@@ -646,7 +787,10 @@ class ZaloOaAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> SendResult:
-        return await self._send_attachment(str(chat_id), Path(image_path), caption or "")
+        result = await self._send_attachment(str(chat_id), Path(image_path), caption or "")
+        return self._after_attachment(
+            str(chat_id), result, f"[ảnh {Path(image_path).name}] {caption or ''}", metadata
+        )
 
     async def send_image(
         self,
@@ -659,9 +803,12 @@ class ZaloOaAdapter(BasePlatformAdapter):
         if str(image_url).startswith(("http://", "https://")):
             path = await asyncio.to_thread(_media.download_to, image_url, self.media_dir)
             if path is None:
-                return SendResult(success=False, error="image download failed")
-            return await self._send_attachment(str(chat_id), path, caption or "")
-        return await self._send_attachment(str(chat_id), Path(image_url), caption or "")
+                result = SendResult(success=False, error="image download failed")
+            else:
+                result = await self._send_attachment(str(chat_id), path, caption or "")
+        else:
+            result = await self._send_attachment(str(chat_id), Path(image_url), caption or "")
+        return self._after_attachment(str(chat_id), result, f"[ảnh] {caption or ''}", metadata)
 
     # Tên tham số phải đúng ``file_path``: mọi call site trong Hermes (kanban
     # watcher, notification, slash command, base adapter) đều gọi bằng keyword
@@ -677,12 +824,16 @@ class ZaloOaAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> SendResult:
-        return await self._send_attachment(
+        result = await self._send_attachment(
             str(chat_id),
             Path(file_path),
             caption or "",
             force_file=True,
             override_name=file_name,
+        )
+        name = file_name or Path(file_path).name
+        return self._after_attachment(
+            str(chat_id), result, f"[tệp {name}] {caption or ''}", metadata
         )
 
     async def _send_attachment(

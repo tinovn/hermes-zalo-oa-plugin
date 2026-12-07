@@ -216,6 +216,8 @@ class OaClient:
         # None = chưa biết OA này dùng endpoint nào. Sau lần -235 đầu tiên thì
         # ghim v2.0 lại, để không tin nào cũng phải ăn một lần gọi hỏng.
         self._message_url: Optional[str] = None
+        # Tên OA (getoa trả kèm) — để cảnh báo gửi hỏng nói rõ OA nào.
+        self.oa_name: str = ""
 
     # ── OAuth ──
     def permission_url(self, redirect_uri: str, state: str) -> str:
@@ -309,9 +311,11 @@ class OaClient:
 
     async def get_oa_id(self) -> str:
         d = await self._get(GET_OA_URL)
-        oa_id = ((d.get("data") or {}).get("oa_id")) or ""
+        data = d.get("data") if isinstance(d.get("data"), dict) else {}
+        oa_id = data.get("oa_id") or ""
         if not oa_id:
             raise OaPermanentError(-1, "getoa không trả oa_id")
+        self.oa_name = str(data.get("name") or "").strip()
         return str(oa_id)
 
     async def get_user_detail(self, user_id: str) -> Dict[str, Any]:

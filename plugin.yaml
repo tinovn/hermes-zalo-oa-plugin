@@ -1,7 +1,7 @@
 name: zalo-oa-platform
 label: Zalo OA (chính thức)
 kind: platform
-version: 0.3.0
+version: 0.3.1
 description: >
   Adapter Zalo Official Account cho Hermes Agent qua Open API chính thức
   (webhook vào, /v3.0/oa/message/cs ra). Không dùng API không chính thức nên
@@ -65,6 +65,10 @@ optional_env:
   - name: ZALO_OA_HOME_CHANNEL
     description: "user_id mặc định để cron/notification đẩy về."
     prompt: "Home channel"
+    password: false
+  - name: ZALO_OA_ALERT_TO
+    description: "Nơi báo người trực khi trả lời khách gửi hỏng: bỏ trống (home channel zalo-personal, không có thì chủ OA), zalo-personal, zalo-personal:<chat_id>, oa:owner hoặc off."
+    prompt: "Kênh báo gửi hỏng"
     password: false
   - name: TINO_LANDING_BRIDGE_URL
     description: "Endpoint landing_upload_image của MCP — bật tool đưa ảnh khách gửi lên landing."
