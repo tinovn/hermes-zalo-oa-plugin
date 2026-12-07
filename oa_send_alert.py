@@ -20,18 +20,29 @@ Ba ràng buộc, đừng phá:
    vẫn trả ``success`` kèm ``raw_response.dropped`` — cảnh báo biến mất âm
    thầm. Vì thế ``delivered`` coi ``dropped`` là CHƯA báo được, thử kênh sau.
 
+Kênh báo (``ZALO_OA_ALERT_TO``, danh sách cách nhau dấu phẩy, thử lần lượt,
+kênh đầu tiên báo được là xong): ``zalo-personal[:<chat_id>]``, ``oa:owner``,
+``email:<addr>[;<addr2>...]`` (SMTP STARTTLS, cấu hình ``ZALO_OA_ALERT_SMTP_*``,
+mật khẩu đọc từ file lúc gửi và không bao giờ vào log).
+
 Module gần như thuần: chỉ chạm ``gateway.run`` (nạp muộn, trong try) để tìm
-adapter zalo-personal đang chạy cùng gateway.
+adapter zalo-personal đang chạy cùng gateway, và ``smtplib`` cho kênh email.
 """
 
 from __future__ import annotations
 
+import asyncio
 import datetime
+import email.utils
 import logging
 import os
 import re
+import smtplib
+import ssl
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
+from email.message import EmailMessage
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -53,7 +64,15 @@ NO_ALERT = "zalo_oa_no_alert"
 
 ZALO_PERSONAL = "zalo-personal"
 OA_OWNER = "oa:owner"
+EMAIL = "email"
+_DEFAULT_PLAN = (ZALO_PERSONAL, OA_OWNER)
 _OFF_VALUES = frozenset({"off", "none", "false", "0"})
+_EMAIL_ADDR_RE = re.compile(r"^[^@\s<>,;:\"]+@[^@\s<>,;:\"]+\.[^@\s<>,;:\"]+$")
+# Một lần gửi email (kết nối + STARTTLS + đăng nhập + gửi) tối đa ngần này;
+# mỗi thao tác socket còn có trần riêng _SMTP_SOCKET_TIMEOUT_S.
+EMAIL_TIMEOUT_S = 30.0
+_SMTP_SOCKET_TIMEOUT_S = 20
+_DEFAULT_SMTP_PORT = 587
 
 # Lỗi Zalo đã qua adapter có dạng "[<mã>] <thông điệp>" (OaError.__str__),
 # có khi kèm tiền tố ("hết lượt thử: [-32] ...").
@@ -124,28 +143,58 @@ def format_alert(
     )
 
 
+def format_subject(*, oa_name: str, customer_name: str, chat_id: str) -> str:
+    """Tiêu đề email cảnh báo — một dòng (clip gom mọi xuống dòng: tên hiển
+    thị của khách không chèn được header)."""
+    oa = clip(f"OA {oa_name}" if (oa_name or "").strip() else "Zalo OA", 80)
+    who = clip(customer_name, 60) or f"mã {mask_uid(chat_id)}"
+    return f"[Cảnh báo] {oa}: không gửi được trả lời cho khách {who}"
+
+
+def _parse_target(item: str) -> Optional[str]:
+    """Một mục của ``ZALO_OA_ALERT_TO`` → dạng chuẩn, hoặc None nếu không hiểu."""
+    item = item.strip()
+    low = item.lower()
+    if low in (OA_OWNER, ZALO_PERSONAL):
+        return low
+    if low.startswith(ZALO_PERSONAL + ":"):
+        chat = item.split(":", 1)[1].strip()
+        return f"{ZALO_PERSONAL}:{chat}" if chat else None
+    if low.startswith(EMAIL + ":"):
+        addrs = [a.strip() for a in item.split(":", 1)[1].split(";") if a.strip()]
+        if addrs and all(_EMAIL_ADDR_RE.match(a) for a in addrs):
+            return f"{EMAIL}:" + ";".join(addrs)
+    return None
+
+
 def alert_plan(raw: Optional[str]) -> List[str]:
     """``ZALO_OA_ALERT_TO`` → các kênh thử lần lượt. ``[]`` = tắt báo.
 
-    Kênh zalo-personal không với tới được thì lùi về chủ OA: mất cảnh báo tệ
-    hơn nhận nhầm kênh.
+    Danh sách cách nhau dấu phẩy, kênh đầu tiên báo được là xong, các kênh sau
+    chỉ là đường lùi. Bỏ trống → zalo-personal rồi chủ OA. Mục không hiểu bị
+    bỏ qua (kèm cảnh báo log); không còn mục nào hợp lệ thì dùng mặc định —
+    gõ sai một chữ không được làm mất cảnh báo.
     """
     value = (raw or "").strip()
-    low = value.lower()
-    if low in _OFF_VALUES:
+    if value.lower() in _OFF_VALUES:
         return []
-    if low == OA_OWNER:
-        return [OA_OWNER]
-    if low == ZALO_PERSONAL:
-        return [ZALO_PERSONAL, OA_OWNER]
-    if low.startswith(ZALO_PERSONAL + ":") and value.split(":", 1)[1].strip():
-        return [f"{ZALO_PERSONAL}:{value.split(':', 1)[1].strip()}", OA_OWNER]
-    if value:
-        logger.warning(
-            "[zalo-oa] ZALO_OA_ALERT_TO=%r không hiểu — dùng mặc định zalo-personal rồi oa:owner",
-            value,
-        )
-    return [ZALO_PERSONAL, OA_OWNER]
+    plan: List[str] = []
+    for item in value.split(","):
+        target = _parse_target(item)
+        if target is None:
+            if item.strip():
+                logger.warning(f"[zalo-oa] ZALO_OA_ALERT_TO: bỏ mục không hiểu {item.strip()!r}")
+            continue
+        if target not in plan:
+            plan.append(target)
+    if not plan:
+        if value:
+            logger.warning(
+                "[zalo-oa] ZALO_OA_ALERT_TO không có kênh hợp lệ — dùng mặc định "
+                "zalo-personal rồi oa:owner"
+            )
+        return list(_DEFAULT_PLAN)
+    return plan
 
 
 def find_zalo_personal(target: str = ZALO_PERSONAL) -> Tuple[Any, str]:
@@ -183,18 +232,26 @@ def find_zalo_personal(target: str = ZALO_PERSONAL) -> Tuple[Any, str]:
         return None, ""
 
 
-def resolve_targets(raw: Optional[str], owner_uid: str) -> List[Tuple[str, Any, str]]:
-    """``[(nhãn, adapter, chat_id)]`` theo thứ tự thử. ``adapter`` None = gửi
-    qua chính OA này cho chủ OA."""
-    out: List[Tuple[str, Any, str]] = []
+def resolve_targets(raw: Optional[str], owner_uid: str) -> List[Tuple[str, Any, Any]]:
+    """``[(loại, handle, đích)]`` theo thứ tự thử, chỉ gồm kênh dùng được:
+
+    * ``(OA_OWNER, None, owner_uid)`` — gửi qua chính OA này cho chủ OA;
+    * ``(ZALO_PERSONAL, adapter, chat_id)``;
+    * ``(EMAIL, SmtpConfig, [địa chỉ…])``.
+    """
+    out: List[Tuple[str, Any, Any]] = []
     for target in alert_plan(raw):
         if target == OA_OWNER:
             if owner_uid:
                 out.append((OA_OWNER, None, str(owner_uid)))
-            continue
-        adapter, chat = find_zalo_personal(target)
-        if adapter is not None:
-            out.append((ZALO_PERSONAL, adapter, chat))
+        elif target.startswith(EMAIL + ":"):
+            cfg = smtp_config()
+            if cfg is not None:
+                out.append((EMAIL, cfg, target.split(":", 1)[1].split(";")))
+        else:
+            adapter, chat = find_zalo_personal(target)
+            if adapter is not None:
+                out.append((ZALO_PERSONAL, adapter, chat))
     return out
 
 
@@ -204,6 +261,120 @@ def delivered(result: Any) -> bool:
         return False
     raw = getattr(result, "raw_response", None)
     return not (isinstance(raw, dict) and raw.get("dropped"))
+
+
+# ── kênh email (SMTP qua STARTTLS) ───────────────────────────────────────
+
+
+class SmtpSetupError(Exception):
+    """Cấu hình SMTP dùng không được lúc gửi (vd file mật khẩu rỗng)."""
+
+
+@dataclass(frozen=True)
+class SmtpConfig:
+    """KHÔNG chứa mật khẩu: mật khẩu đọc lúc gửi, xem ``_smtp_password``."""
+
+    host: str
+    port: int
+    user: str
+    sender: str
+    password_file: str
+
+
+def smtp_config() -> Optional[SmtpConfig]:
+    """Đọc ``ZALO_OA_ALERT_SMTP_*``; thiếu thì bỏ kênh email (một dòng log)."""
+    env = {k: (os.getenv(k) or "").strip() for k in (
+        "ZALO_OA_ALERT_SMTP_HOST", "ZALO_OA_ALERT_SMTP_PORT", "ZALO_OA_ALERT_SMTP_USER",
+        "ZALO_OA_ALERT_SMTP_PASSWORD_FILE", "ZALO_OA_ALERT_SMTP_FROM",
+    )}
+    has_password = bool(env["ZALO_OA_ALERT_SMTP_PASSWORD_FILE"]) or bool(
+        os.getenv("ZALO_OA_ALERT_SMTP_PASSWORD")
+    )
+    missing = [k for k in ("ZALO_OA_ALERT_SMTP_HOST", "ZALO_OA_ALERT_SMTP_USER",
+                           "ZALO_OA_ALERT_SMTP_FROM") if not env[k]]
+    if not has_password:
+        missing.append("ZALO_OA_ALERT_SMTP_PASSWORD_FILE")
+    sender_addr = email.utils.parseaddr(env["ZALO_OA_ALERT_SMTP_FROM"])[1]
+    if env["ZALO_OA_ALERT_SMTP_FROM"] and not _EMAIL_ADDR_RE.match(sender_addr):
+        missing.append("ZALO_OA_ALERT_SMTP_FROM (địa chỉ hợp lệ)")
+    try:
+        port = int(env["ZALO_OA_ALERT_SMTP_PORT"] or _DEFAULT_SMTP_PORT)
+        if not 0 < port < 65536:
+            raise ValueError
+    except ValueError:
+        missing.append("ZALO_OA_ALERT_SMTP_PORT (số cổng)")
+        port = 0
+    if missing:
+        logger.warning(f"[zalo-oa] bỏ kênh email cảnh báo: thiếu {', '.join(missing)}")
+        return None
+    return SmtpConfig(
+        host=env["ZALO_OA_ALERT_SMTP_HOST"],
+        port=port,
+        user=env["ZALO_OA_ALERT_SMTP_USER"],
+        sender=env["ZALO_OA_ALERT_SMTP_FROM"],
+        password_file=env["ZALO_OA_ALERT_SMTP_PASSWORD_FILE"],
+    )
+
+
+def _smtp_password(cfg: SmtpConfig) -> str:
+    """Đọc lúc gửi (đổi mật khẩu không cần khởi động lại). File thắng biến
+    ``ZALO_OA_ALERT_SMTP_PASSWORD``; biến chỉ dùng khi không đặt file."""
+    if cfg.password_file:
+        with open(cfg.password_file, encoding="utf-8") as f:
+            password = f.read().rstrip("\r\n")
+    else:
+        password = os.getenv("ZALO_OA_ALERT_SMTP_PASSWORD") or ""
+    if not password:
+        raise SmtpSetupError("mật khẩu SMTP rỗng")
+    return password
+
+
+def send_email_sync(cfg: SmtpConfig, recipients: List[str], subject: str, body: str) -> None:
+    """Gửi một email text thuần UTF-8. Chạy trong thread (smtplib chặn)."""
+    password = _smtp_password(cfg)
+    msg = EmailMessage()
+    msg["From"] = cfg.sender
+    msg["To"] = ", ".join(recipients)
+    msg["Subject"] = subject
+    msg["Date"] = email.utils.format_datetime(datetime.datetime.now(_VN_TZ))
+    domain = email.utils.parseaddr(cfg.sender)[1].rsplit("@", 1)[-1]
+    msg["Message-ID"] = email.utils.make_msgid(domain=domain)
+    # quoted-printable: thân 7-bit, máy chủ không có 8BITMIME vẫn nhận nguyên.
+    msg.set_content(body, charset="utf-8", cte="quoted-printable")
+    with smtplib.SMTP(cfg.host, cfg.port, timeout=_SMTP_SOCKET_TIMEOUT_S) as smtp:
+        smtp.starttls(context=ssl.create_default_context())  # kiểm chứng chỉ + tên máy
+        smtp.login(cfg.user, password)
+        smtp.send_message(msg)
+
+
+def smtp_error_summary(exc: BaseException) -> str:
+    """Lớp lỗi + mã/thông điệp SMTP. Không bao giờ có mật khẩu hay thân thư."""
+    name = type(exc).__name__
+    if isinstance(exc, smtplib.SMTPResponseException):
+        raw = exc.smtp_error
+        text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        return f"{name} {exc.smtp_code} {clip(text, 200)}"
+    if isinstance(exc, smtplib.SMTPRecipientsRefused):
+        codes = sorted({str(v[0]) for v in exc.recipients.values() if isinstance(v, tuple)})
+        return f"{name} {','.join(codes)}"
+    if isinstance(exc, SmtpSetupError):
+        return f"{name} {exc}"
+    return name
+
+
+async def deliver_email(
+    cfg: SmtpConfig, recipients: List[str], subject: str, body: str
+) -> bool:
+    """True khi máy chủ SMTP đã nhận thư. Lỗi gì cũng chỉ log rồi trả False."""
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(send_email_sync, cfg, recipients, subject, body),
+            timeout=EMAIL_TIMEOUT_S,
+        )
+        return True
+    except Exception as e:
+        logger.warning(f"[zalo-oa] gửi email cảnh báo lỗi: {smtp_error_summary(e)}")
+        return False
 
 
 class AlertLedger:

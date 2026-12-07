@@ -12,6 +12,8 @@ giờ làm vỡ đường gửi cho khách.
 import asyncio
 import datetime
 import os
+import smtplib
+import ssl
 import sys
 import time
 import types
@@ -327,6 +329,180 @@ class AlertContentTest(AlertTestBase):
         self.assertTrue(self.zp.sent[0][1].startswith("Cảnh báo ⚠️ OA VNNIC Đà Nẵng: "))
 
 
+class FakeSMTP:
+    """Thay smtplib.SMTP: ghi lại từng bước, ném lỗi ở bước ``fail_at``."""
+
+    instances: list = []
+    fail_at = None  # "connect" | "starttls" | "login" | "send"
+    exc: BaseException = RuntimeError("chưa đặt")
+    delay = 0.0
+
+    def __init__(self, host, port, timeout=None):
+        self.calls = [("connect", host, port, timeout)]
+        self.message = None
+        self.raw = b""
+        FakeSMTP.instances.append(self)
+        self._maybe_fail("connect")
+
+    def _maybe_fail(self, step):
+        if FakeSMTP.fail_at == step:
+            raise FakeSMTP.exc
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.calls.append(("quit",))
+        return False
+
+    def starttls(self, context=None):
+        self.calls.append(("starttls", context))
+        self._maybe_fail("starttls")
+
+    def login(self, user, password):
+        self.calls.append(("login", user, password))
+        self._maybe_fail("login")
+
+    def send_message(self, msg):
+        if FakeSMTP.delay:
+            time.sleep(FakeSMTP.delay)
+        self.message, self.raw = msg, bytes(msg)
+        self.calls.append(("send",))
+        self._maybe_fail("send")
+
+
+class EmailTargetTest(AlertTestBase):
+    PASSWORD = "s3cret-pw"
+
+    def setUp(self):
+        super().setUp()
+        FakeSMTP.instances, FakeSMTP.fail_at, FakeSMTP.delay = [], None, 0.0
+        smtp = mock.patch.object(A._alert.smtplib, "SMTP", FakeSMTP)
+        smtp.start()
+        self.addCleanup(smtp.stop)
+        self.pw_file = Path(self.dir) / "smtp-password"
+        self.pw_file.write_text(self.PASSWORD + "\n", encoding="utf-8")
+        os.chmod(self.pw_file, 0o600)
+        for k, v in {
+            "ZALO_OA_ALERT_TO": "email:truc@example.com; phong@example.com , oa:owner",
+            "ZALO_OA_ALERT_SMTP_HOST": "smtp.example.net",
+            "ZALO_OA_ALERT_SMTP_PORT": None,
+            "ZALO_OA_ALERT_SMTP_USER": "canhbao@example.net",
+            "ZALO_OA_ALERT_SMTP_PASSWORD_FILE": str(self.pw_file),
+            "ZALO_OA_ALERT_SMTP_PASSWORD": None,
+            "ZALO_OA_ALERT_SMTP_FROM": "Ông Bụt OA <no-reply@tinomail.com>",
+        }.items():
+            self.setenv(k, v)
+        self.bot.window.mark_inbound(OWNER)  # đường lùi oa:owner gửi được
+        self.client.oa_name = "VNNIC Đà Nẵng"
+
+    def setenv(self, key, value):
+        self._env.setdefault(key, os.environ.get(key))
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+    def test_gui_email_starttls_truoc_dang_nhap_va_dung_noi_dung(self):
+        with self.assertLogs(A.logger, level="WARNING") as logs:
+            self.fail_once()
+        self.assertIn("kenh_bao=email", "\n".join(logs.output))
+        self.assertEqual(len(FakeSMTP.instances), 1)
+        smtp = FakeSMTP.instances[0]
+        self.assertEqual([c[0] for c in smtp.calls],
+                         ["connect", "starttls", "login", "send", "quit"])
+        self.assertEqual(smtp.calls[0][1:], ("smtp.example.net", 587, 20))
+        ctx = smtp.calls[1][1]
+        self.assertIsInstance(ctx, ssl.SSLContext)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+        # Mật khẩu đọc từ file, bỏ dấu xuống dòng cuối.
+        self.assertEqual(smtp.calls[2][1:], ("canhbao@example.net", self.PASSWORD))
+
+        msg = smtp.message
+        self.assertEqual(msg["To"], "truc@example.com, phong@example.com")
+        self.assertEqual(str(msg["From"]), "Ông Bụt OA <no-reply@tinomail.com>")
+        self.assertEqual(
+            str(msg["Subject"]),
+            "[Cảnh báo] OA VNNIC Đà Nẵng: không gửi được trả lời cho khách Khách A",
+        )
+        self.assertTrue(msg["Message-ID"].endswith("@tinomail.com>"))
+        self.assertTrue(msg["Date"])
+        self.assertEqual(msg.get_content_charset(), "utf-8")
+        body = msg.get_content()
+        self.assertIn("KHÔNG gửi được trả lời cho khách Khách A", body)
+        self.assertIn("Lỗi Zalo: -200 Send message failed", body)
+        self.assertNotIn(self.PASSWORD.encode(), smtp.raw)
+        # Email tới là xong: không gửi thêm qua kênh khác.
+        self.assertEqual(self.client.texts, [])
+        self.assertEqual(self.zp.sent, [])
+
+    def _assert_fell_back_to_owner(self, logs, expect):
+        out = "\n".join(logs.output)
+        self.assertIn(expect, out)
+        self.assertNotIn(self.PASSWORD, out)
+        self.assertEqual(self.client.texts[0][0], OWNER)
+        self.assertIn("KHÔNG gửi được trả lời", self.client.texts[0][1])
+
+    def test_sai_mat_khau_thi_lui_ve_kenh_sau(self):
+        FakeSMTP.fail_at = "login"
+        FakeSMTP.exc = smtplib.SMTPAuthenticationError(535, b"5.7.8 Authentication failed")
+        with self.assertLogs(level="WARNING") as logs:
+            self.fail_once()
+        self._assert_fell_back_to_owner(logs, "SMTPAuthenticationError 535 5.7.8 Authentication failed")
+
+    def test_ket_noi_qua_han_thi_lui_ve_kenh_sau(self):
+        FakeSMTP.fail_at = "connect"
+        FakeSMTP.exc = TimeoutError("timed out")
+        with self.assertLogs(level="WARNING") as logs:
+            self.fail_once()
+        self._assert_fell_back_to_owner(logs, "gửi email cảnh báo lỗi: TimeoutError")
+
+    def test_tong_thoi_gian_qua_han_thi_lui_ve_kenh_sau(self):
+        FakeSMTP.delay = 0.3
+        with mock.patch.object(A._alert, "EMAIL_TIMEOUT_S", 0.05), \
+             self.assertLogs(level="WARNING") as logs:
+            self.fail_once()
+        self._assert_fell_back_to_owner(logs, "gửi email cảnh báo lỗi: TimeoutError")
+
+    def test_file_mat_khau_rong_thi_lui_ve_kenh_sau(self):
+        self.pw_file.write_text("\n", encoding="utf-8")
+        with self.assertLogs(level="WARNING") as logs:
+            self.fail_once()
+        self._assert_fell_back_to_owner(logs, "SmtpSetupError mật khẩu SMTP rỗng")
+        self.assertEqual(FakeSMTP.instances, [])
+
+    def test_mat_khau_tu_bien_chi_khi_khong_dat_file(self):
+        self.setenv("ZALO_OA_ALERT_SMTP_PASSWORD", "pw-tu-bien")
+        self.fail_once()
+        self.assertEqual(FakeSMTP.instances[0].calls[2][2], self.PASSWORD)  # file thắng
+        self.bot._alerts.mark_alerted(USER, now=0)  # qua 10 phút
+        self.setenv("ZALO_OA_ALERT_SMTP_PASSWORD_FILE", None)
+        self.fail_once()
+        self.assertEqual(FakeSMTP.instances[1].calls[2][2], "pw-tu-bien")
+
+    def test_thieu_cau_hinh_thi_bo_qua_email(self):
+        self.setenv("ZALO_OA_ALERT_SMTP_HOST", None)
+        with self.assertLogs(level="WARNING") as logs:
+            self.fail_once()
+        out = "\n".join(logs.output)
+        self.assertIn("bỏ kênh email cảnh báo: thiếu ZALO_OA_ALERT_SMTP_HOST", out)
+        self.assertIn("kenh_bao=oa:owner", out)
+        self.assertEqual(FakeSMTP.instances, [])
+        self.assertEqual(self.client.texts[0][0], OWNER)
+
+    def test_email_hong_ma_khong_con_kenh_nao_thi_log_cuoi(self):
+        self.setenv("ZALO_OA_ALERT_TO", "email:truc@example.com")
+        FakeSMTP.fail_at = "send"
+        FakeSMTP.exc = smtplib.SMTPRecipientsRefused({"truc@example.com": (550, b"no such user")})
+        with self.assertLogs(level="WARNING") as logs:
+            self.fail_once()
+        out = "\n".join(logs.output)
+        self.assertIn("SMTPRecipientsRefused 550", out)
+        self.assertIn("KHÔNG báo được người trực", out)
+        self.assertEqual(self.client.texts, [])
+
+
 class FileNotInRecentImagesTest(_inb.AdapterTestBase):
     """Gợi ý "gửi dạng ẢNH, không phải File" của tool landing chỉ đúng khi
     tệp thật sự không vào sổ ảnh — khoá hành vi đó lại."""
@@ -356,10 +532,36 @@ class PureHelpersTest(unittest.TestCase):
         for off in ("off", "OFF", "none"):
             self.assertEqual(S.alert_plan(off), [])
         self.assertEqual(S.alert_plan("oa:owner"), [S.OA_OWNER])
-        self.assertEqual(S.alert_plan("zalo-personal"), default)
-        self.assertEqual(S.alert_plan("zalo-personal: 123 "), ["zalo-personal:123", S.OA_OWNER])
+        # Giá trị đặt tay = đúng các kênh liệt kê, theo đúng thứ tự.
+        self.assertEqual(S.alert_plan("zalo-personal"), [S.ZALO_PERSONAL])
+        self.assertEqual(S.alert_plan("zalo-personal: 123 "), ["zalo-personal:123"])
         with self.assertLogs(S.logger, level="WARNING"):
             self.assertEqual(S.alert_plan("telegram"), default)
+
+    def test_alert_plan_danh_sach_dau_phay(self):
+        self.assertEqual(
+            S.alert_plan(" email:a@x.com ; b@y.vn , OA:Owner ,zalo-personal:grp "),
+            ["email:a@x.com;b@y.vn", S.OA_OWNER, "zalo-personal:grp"],
+        )
+        self.assertEqual(S.alert_plan("email:trungntk35@gmail.com,oa:owner"),
+                         ["email:trungntk35@gmail.com", S.OA_OWNER])
+        # Mục lạ/sai bị bỏ (có log), mục đúng giữ nguyên; trùng thì gộp.
+        with self.assertLogs(S.logger, level="WARNING") as logs:
+            plan = S.alert_plan("telegram, email:khong-phai-email, oa:owner,, oa:owner")
+        self.assertEqual(plan, [S.OA_OWNER])
+        self.assertEqual(len(logs.output), 2)
+        with self.assertLogs(S.logger, level="WARNING"):
+            self.assertEqual(S.alert_plan("email:, email:a@b"), [S.ZALO_PERSONAL, S.OA_OWNER])
+
+    def test_tieu_de_email(self):
+        self.assertEqual(
+            S.format_subject(oa_name="VNNIC Đà Nẵng", customer_name="Lan\nAnh", chat_id="u123456"),
+            "[Cảnh báo] OA VNNIC Đà Nẵng: không gửi được trả lời cho khách Lan Anh",
+        )
+        self.assertEqual(
+            S.format_subject(oa_name="", customer_name="", chat_id="9876543210"),
+            "[Cảnh báo] Zalo OA: không gửi được trả lời cho khách mã ..543210",
+        )
 
     def test_parse_send_error(self):
         self.assertEqual(S.parse_send_error("[-200] Send message failed"),

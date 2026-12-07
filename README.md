@@ -47,18 +47,37 @@ Vào OA Manager trả lời tay cho khách.
   lỗi và tự trả lời khách).
 - Chờ 20 giây rồi mới báo: bản gửi lại của gateway lọt thì huỷ. Mỗi khách tối
   đa một cảnh báo / 10 phút. Giờ theo giờ Việt Nam.
-- Kênh báo — `ZALO_OA_ALERT_TO`:
+- Kênh báo — `ZALO_OA_ALERT_TO`: danh sách cách nhau dấu phẩy, thử lần lượt,
+  kênh đầu tiên báo được là xong (các kênh sau chỉ là đường lùi). Mỗi mục là:
 
-  | Giá trị | Gửi tới |
+  | Mục | Gửi tới |
   |---|---|
-  | bỏ trống (mặc định) | home channel của kênh `zalo-personal`; không có thì chủ OA |
   | `zalo-personal` | home channel của `zalo-personal` (cấu hình gateway, rồi `ZALO_PERSONAL_HOME_CHANNEL`) |
   | `zalo-personal:<chat_id>` | chat/nhóm đó trên `zalo-personal` |
   | `oa:owner` | `ZALO_OA_OWNER_UID` qua chính OA (chủ OA phải còn trong cửa sổ 48h) |
-  | `off` | tắt, chỉ ghi log |
+  | `email:<addr>[;<addr2>…]` | email qua SMTP (xem dưới), nhiều người nhận cách nhau `;` |
 
-  Kênh `zalo-personal` không với tới (chưa cài, không có home channel, gửi lỗi
-  hoặc bộ lọc bên đó bỏ tin) thì lùi về chủ OA; không còn kênh nào thì chỉ log.
+  Bỏ trống = `zalo-personal,oa:owner`. `off` = tắt, chỉ ghi log. Mục không
+  hiểu bị bỏ qua (có log); không còn mục nào hợp lệ thì dùng mặc định. Kênh
+  không với tới (chưa cài, thiếu cấu hình, gửi lỗi, bộ lọc bên `zalo-personal`
+  bỏ tin) thì thử mục sau; hết mục thì chỉ log. Ví dụ:
+  `ZALO_OA_ALERT_TO=email:truc@example.com,oa:owner`.
+- Kênh email: SMTP cổng 587 + STARTTLS (kiểm chứng chỉ), thư text thuần UTF-8,
+  tiêu đề `[Cảnh báo] OA <tên>: không gửi được trả lời cho khách <tên|mã ..xxxxxx>`,
+  thân = câu cảnh báo ở trên; mỗi lần gửi tối đa ~30 giây.
+
+  | Biến | Ý nghĩa |
+  |---|---|
+  | `ZALO_OA_ALERT_SMTP_HOST` | máy chủ SMTP (bắt buộc) |
+  | `ZALO_OA_ALERT_SMTP_PORT` | mặc định `587` |
+  | `ZALO_OA_ALERT_SMTP_USER` | tài khoản đăng nhập SMTP (bắt buộc) |
+  | `ZALO_OA_ALERT_SMTP_PASSWORD_FILE` | đường dẫn file chứa mật khẩu (chmod 600), đọc lúc gửi, bỏ dấu xuống dòng cuối |
+  | `ZALO_OA_ALERT_SMTP_PASSWORD` | mật khẩu trực tiếp — chỉ dùng khi KHÔNG đặt `…_PASSWORD_FILE` |
+  | `ZALO_OA_ALERT_SMTP_FROM` | người gửi, vd `Tên OA <no-reply@example.com>` (bắt buộc) |
+
+  Thiếu host/user/mật khẩu/from thì bỏ kênh email (một dòng log) và thử mục
+  sau. Log lỗi SMTP chỉ có lớp lỗi + mã/thông điệp SMTP, không bao giờ có mật
+  khẩu hay nội dung thư.
 - Log mỗi lần hỏng (không chứa chữ của khách), để dò nguyên nhân sau:
   `[zalo-oa] gửi hỏng chat=..123456 code=-200 msg=Send message failed quote_thu=True kenh_bao=zalo-personal`
   (`quote_thu=True` = đã thử trích dẫn rồi gửi lại không trích dẫn).

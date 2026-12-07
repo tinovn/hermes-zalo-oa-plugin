@@ -716,35 +716,46 @@ class ZaloOaAdapter(BasePlatformAdapter):
                 self._alerts.pending.pop(cid, None)
         self._alerts.mark_alerted(cid)
         try:
+            oa_name = str(getattr(self.client, "oa_name", "") or "")
+            customer_name = await self._alert_customer_name(cid)
             text = _alert.format_alert(
-                oa_name=str(getattr(self.client, "oa_name", "") or ""),
-                customer_name=await self._alert_customer_name(cid),
+                oa_name=oa_name,
+                customer_name=customer_name,
                 chat_id=cid,
                 failed_at=failed_at,
                 error=error,
                 customer_text=customer_text,
                 reply_text=reply_text,
             )
-            for label, target_adapter, target_chat in targets:
+            for kind, handle, dest in targets:
                 try:
-                    if target_adapter is None:
+                    if kind == _alert.EMAIL:
+                        # deliver_email tự log lỗi (không lộ mật khẩu/thân thư).
+                        subject = _alert.format_subject(
+                            oa_name=oa_name, customer_name=customer_name, chat_id=cid
+                        )
+                        if await _alert.deliver_email(handle, dest, subject, text):
+                            logger.info(
+                                f"[zalo-oa] đã báo người trực qua email (chat={_alert.mask_uid(cid)})"
+                            )
+                            return
+                        continue
+                    if handle is None:
                         # Chat của chủ OA không bao giờ sinh cảnh báo; NO_ALERT
                         # chặn thêm một lớp cho chắc — không đệ quy.
-                        result = await self.send(
-                            target_chat, text, metadata={_alert.NO_ALERT: True}
-                        )
+                        result = await self.send(dest, text, metadata={_alert.NO_ALERT: True})
                     else:
-                        result = await target_adapter.send(chat_id=target_chat, content=text)
+                        result = await handle.send(chat_id=dest, content=text)
                 except Exception as e:
-                    logger.warning(f"[zalo-oa] báo người trực qua {label} lỗi: {e}")
+                    logger.warning(f"[zalo-oa] báo người trực qua {kind} lỗi: {e}")
                     continue
                 if _alert.delivered(result):
                     logger.info(
-                        f"[zalo-oa] đã báo người trực qua {label} (chat={_alert.mask_uid(cid)})"
+                        f"[zalo-oa] đã báo người trực qua {kind} (chat={_alert.mask_uid(cid)})"
                     )
                     return
                 logger.warning(
-                    f"[zalo-oa] báo người trực qua {label} không tới: "
+                    f"[zalo-oa] báo người trực qua {kind} không tới: "
                     f"{getattr(result, 'error', None) or getattr(result, 'raw_response', None)}"
                 )
             logger.warning(
