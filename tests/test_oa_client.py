@@ -191,6 +191,15 @@ class SendTest(unittest.TestCase):
         self.assertEqual(seen["payload"]["recipient"], {"user_id": "u1"})
         self.assertEqual(seen["payload"]["message"], {"text": "chào anh"})
 
+    def test_getoa_nho_ten_oa_cho_canh_bao(self):
+        async def fake(url, data=None):
+            self.assertEqual(url, oa_client.GET_OA_URL)
+            return {"data": {"oa_id": "oa-7", "name": " VNNIC Đà Nẵng "}}
+
+        with mock.patch.object(self.c, "_get", side_effect=fake):
+            self.assertEqual(asyncio.run(self.c.get_oa_id()), "oa-7")
+        self.assertEqual(self.c.oa_name, "VNNIC Đà Nẵng")
+
     def test_quote_included_when_given(self):
         async def fake(url, payload):
             self.assertEqual(payload["message"]["quote_message_id"], "m1")

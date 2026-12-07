@@ -27,6 +27,63 @@ Hệ quả cho các tính năng chủ động (nhắc lịch, follow-up, cron): 
 
 ---
 
+## Trả lời khách gửi hỏng → báo người trực
+
+Zalo đôi khi từ chối câu trả lời (vd `-200 Send message failed`) — plugin gửi lại
+không trích dẫn, gateway gửi lại bản text thuần, vẫn hỏng thì khách bị bỏ lửng.
+Plugin báo ngay một người trực để trả lời tay trong OA Manager:
+
+```
+Cảnh báo ⚠️ OA <tên OA>: KHÔNG gửi được trả lời cho khách <tên> (mã ..<6 số cuối uid>) lúc HH:MM dd/mm.
+Lỗi Zalo: -200 Send message failed
+Khách nhắn: «<tin cuối của khách, tối đa 200 ký tự>»
+Bot định trả lời: «<tối đa 300 ký tự>»
+Vào OA Manager trả lời tay cho khách.
+```
+
+- Báo cho mọi tin tới **khách** (không phải chủ OA) hỏng hẳn: lỗi Zalo, chặn
+  ngoài cửa sổ 48h, ảnh/tệp gateway gửi kèm câu trả lời. Không báo cho câu bảo
+  trì, lời chào, tin bị bộ lọc bỏ có chủ đích, hay tool `oa_send_*` (agent nhận
+  lỗi và tự trả lời khách).
+- Chờ 20 giây rồi mới báo: bản gửi lại của gateway lọt thì huỷ. Mỗi khách tối
+  đa một cảnh báo / 10 phút. Giờ theo giờ Việt Nam.
+- Kênh báo — `ZALO_OA_ALERT_TO`: danh sách cách nhau dấu phẩy, thử lần lượt,
+  kênh đầu tiên báo được là xong (các kênh sau chỉ là đường lùi). Mỗi mục là:
+
+  | Mục | Gửi tới |
+  |---|---|
+  | `zalo-personal` | home channel của `zalo-personal` (cấu hình gateway, rồi `ZALO_PERSONAL_HOME_CHANNEL`) |
+  | `zalo-personal:<chat_id>` | chat/nhóm đó trên `zalo-personal` |
+  | `oa:owner` | `ZALO_OA_OWNER_UID` qua chính OA (chủ OA phải còn trong cửa sổ 48h) |
+  | `email:<addr>[;<addr2>…]` | email qua SMTP (xem dưới), nhiều người nhận cách nhau `;` |
+
+  Bỏ trống = `zalo-personal,oa:owner`. `off` = tắt, chỉ ghi log. Mục không
+  hiểu bị bỏ qua (có log); không còn mục nào hợp lệ thì dùng mặc định. Kênh
+  không với tới (chưa cài, thiếu cấu hình, gửi lỗi, bộ lọc bên `zalo-personal`
+  bỏ tin) thì thử mục sau; hết mục thì chỉ log. Ví dụ:
+  `ZALO_OA_ALERT_TO=email:truc@example.com,oa:owner`.
+- Kênh email: SMTP cổng 587 + STARTTLS (kiểm chứng chỉ), thư text thuần UTF-8,
+  tiêu đề `[Cảnh báo] OA <tên>: không gửi được trả lời cho khách <tên|mã ..xxxxxx>`,
+  thân = câu cảnh báo ở trên; mỗi lần gửi tối đa ~30 giây.
+
+  | Biến | Ý nghĩa |
+  |---|---|
+  | `ZALO_OA_ALERT_SMTP_HOST` | máy chủ SMTP (bắt buộc) |
+  | `ZALO_OA_ALERT_SMTP_PORT` | mặc định `587` |
+  | `ZALO_OA_ALERT_SMTP_USER` | tài khoản đăng nhập SMTP (bắt buộc) |
+  | `ZALO_OA_ALERT_SMTP_PASSWORD_FILE` | đường dẫn file chứa mật khẩu (chmod 600), đọc lúc gửi, bỏ dấu xuống dòng cuối |
+  | `ZALO_OA_ALERT_SMTP_PASSWORD` | mật khẩu trực tiếp — chỉ dùng khi KHÔNG đặt `…_PASSWORD_FILE` |
+  | `ZALO_OA_ALERT_SMTP_FROM` | người gửi, vd `Tên OA <no-reply@example.com>` (bắt buộc) |
+
+  Thiếu host/user/mật khẩu/from thì bỏ kênh email (một dòng log) và thử mục
+  sau. Log lỗi SMTP chỉ có lớp lỗi + mã/thông điệp SMTP, không bao giờ có mật
+  khẩu hay nội dung thư.
+- Log mỗi lần hỏng (không chứa chữ của khách), để dò nguyên nhân sau:
+  `[zalo-oa] gửi hỏng chat=..123456 code=-200 msg=Send message failed quote_thu=True kenh_bao=zalo-personal`
+  (`quote_thu=True` = đã thử trích dẫn rồi gửi lại không trích dẫn).
+
+---
+
 ## Ảnh khách gửi → đưa lên landing
 
 Khách gửi ảnh trong chat OA rồi bảo "cho ảnh này lên web": agent gọi
@@ -138,6 +195,7 @@ oa_webhook.py    — HTTP server, xác thực chữ ký, bóc sự kiện
 oa_window.py     — sổ cửa sổ tư vấn 48h/7 ngày
 oa_media.py      — nén ảnh dưới trần ~1MB, tải media inbound có chặn dung lượng
 oa_tools.py      — tool cho agent: gửi file/ảnh ra, đưa ảnh khách gửi lên landing
+oa_send_alert.py — báo người trực khi trả lời khách gửi hỏng hẳn
 oa_landing_bridge.py — cầu ảnh → landing (đọc file an toàn, thu nhỏ, upload)
 outbound_scrub.py — chặn rò rỉ vận hành/tên model ra khách, markdown → plain
 message_filtering.py, image_resize.py  — dùng chung với plugin Zalo cá nhân

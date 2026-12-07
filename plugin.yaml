@@ -1,7 +1,7 @@
 name: zalo-oa-platform
 label: Zalo OA (chính thức)
 kind: platform
-version: 0.3.0
+version: 0.3.1
 description: >
   Adapter Zalo Official Account cho Hermes Agent qua Open API chính thức
   (webhook vào, /v3.0/oa/message/cs ra). Không dùng API không chính thức nên
@@ -65,6 +65,34 @@ optional_env:
   - name: ZALO_OA_HOME_CHANNEL
     description: "user_id mặc định để cron/notification đẩy về."
     prompt: "Home channel"
+    password: false
+  - name: ZALO_OA_ALERT_TO
+    description: "Nơi báo người trực khi trả lời khách gửi hỏng: danh sách cách nhau dấu phẩy, thử lần lượt — zalo-personal, zalo-personal:<chat_id>, oa:owner, email:<addr>[;<addr2>]. Bỏ trống = zalo-personal,oa:owner; off = tắt."
+    prompt: "Kênh báo gửi hỏng"
+    password: false
+  - name: ZALO_OA_ALERT_SMTP_HOST
+    description: "Máy chủ SMTP cho kênh báo email (STARTTLS)."
+    prompt: "SMTP host"
+    password: false
+  - name: ZALO_OA_ALERT_SMTP_PORT
+    description: "Cổng SMTP (mặc định 587)."
+    prompt: "SMTP port"
+    password: false
+  - name: ZALO_OA_ALERT_SMTP_USER
+    description: "Tài khoản đăng nhập SMTP."
+    prompt: "SMTP user"
+    password: false
+  - name: ZALO_OA_ALERT_SMTP_PASSWORD_FILE
+    description: "Đường dẫn file (chmod 600) chứa mật khẩu SMTP; đọc lúc gửi."
+    prompt: "SMTP password file"
+    password: false
+  - name: ZALO_OA_ALERT_SMTP_PASSWORD
+    description: "Mật khẩu SMTP trực tiếp — chỉ dùng khi không đặt ZALO_OA_ALERT_SMTP_PASSWORD_FILE."
+    prompt: "SMTP password"
+    password: true
+  - name: ZALO_OA_ALERT_SMTP_FROM
+    description: "Người gửi email cảnh báo, vd 'Tên OA <no-reply@example.com>'."
+    prompt: "SMTP from"
     password: false
   - name: TINO_LANDING_BRIDGE_URL
     description: "Endpoint landing_upload_image của MCP — bật tool đưa ảnh khách gửi lên landing."
