@@ -463,6 +463,80 @@ class GoiYTheoDungLoiTest(unittest.TestCase):
                          post=mock.Mock(side_effect=ValueError("bất ngờ")))
         self.assertIn("MỘT lần", out["hint"])
 
+    SLUG_HINT = "KHÔNG tự bịa slug"
+    BAD_PHOTO = "ảnh KHÁC"
+
+    def test_mcp_bao_anh_hong_thi_xin_anh_khac_khong_phai_slug_sai(self):
+        # Đúng nguyên văn MCP landing_upload_image trả về.
+        for msg in (
+            "File tải lên không phải ảnh hợp lệ (chỉ nhận JPG/PNG/GIF/WebP).",
+            "File tải lên không phải ảnh hợp lệ hoặc đã bị cắt dữ liệu.",
+            "Ảnh base64 không hợp lệ.",
+            "Ảnh quá lớn (tối đa 6MB). Gửi ảnh nhỏ hơn giúp em.",
+        ):
+            post = mock.Mock(return_value={"error": "invalid_parameter", "message": msg})
+            out = self._call({"slug": "s", "task_id": "sess-1"}, post=post)
+            self.assertEqual(out["error"], f"upload rejected: {msg}")
+            self.assertIn(self.BAD_PHOTO, out["hint"], msg)
+            self.assertNotIn(self.SLUG_HINT, out["hint"], msg)
+
+    def test_mcp_trang_cua_tai_khoan_khac_thi_xac_thuc_chu_trang(self):
+        post = mock.Mock(return_value={
+            "error": "forbidden",
+            "message": "Trang này thuộc tài khoản khác. Khách cần xác thực chủ trang "
+                       "(auth_start/auth_verify) rồi thử lại."})
+        out = self._call({"slug": "s", "task_id": "sess-1"}, post=post)
+        self.assertIn("hướng dẫn xác thực chủ trang trong error", out["hint"])
+        self.assertIn("conv_token", out["hint"])
+        self.assertIn("KHÔNG đổi sang slug khác", out["hint"])
+        self.assertNotIn(self.SLUG_HINT, out["hint"])
+
+    def test_chi_khong_tim_thay_hoac_hoi_thoai_khac_moi_la_slug_sai(self):
+        for msg in ("not_found", "Không tìm thấy landing 'tiem-banh'.",
+                    "Landing này thuộc hội thoại khác."):
+            post = mock.Mock(return_value={"error": "not_found", "message": msg})
+            out = self._call({"slug": "tiem-banh", "task_id": "sess-1"}, post=post)
+            self.assertIn(self.SLUG_HINT, out["hint"], msg)
+
+    def test_mcp_tu_choi_ly_do_khac_thi_thu_lai_khong_do_tai_anh(self):
+        post = mock.Mock(return_value={"error": "internal_error",
+                                       "message": "Web-build đang bận, thử lại sau."})
+        out = self._call({"slug": "s", "task_id": "sess-1"}, post=post)
+        self.assertIn("MỘT lần", out["hint"])
+        self.assertNotIn(self.SLUG_HINT, out["hint"])
+        self.assertNotIn(self.BLAME_PHOTO, out["hint"])
+
+    def test_ma_mcp_khong_phai_o_anh_di_theo_bang_goi_y_chung(self):
+        post = mock.Mock(return_value={"error": "rate_limited", "code": "RATE_LIMITED",
+                                       "message": "Quá nhiều lượt tải, thử lại sau 1 phút.",
+                                       "next_step": "Đợi 1 phút"})
+        out = self._call({"slug": "s", "task_id": "sess-1", "vi_tri": {"index": 1}}, post=post)
+        self.assertNotIn("code", out)
+        self.assertNotIn("o_anh", out)
+        self.assertIn("MỘT lần", out["hint"])
+
+    def test_ma_o_anh_van_tra_lua_chon_o(self):
+        post = mock.Mock(return_value={"error": "invalid_parameter", "code": "KHONG_CO_O_ANH",
+                                       "message": "Mục này không có ô ảnh",
+                                       "next_step": "Chọn mục khác có ảnh"})
+        out = self._call({"slug": "s", "task_id": "sess-1", "vi_tri": {"index": 4}}, post=post)
+        self.assertEqual(out["code"], "KHONG_CO_O_ANH")
+        self.assertEqual(out["hint"], "Chọn mục khác có ảnh")
+
+    def test_anh_trong_kho_bi_don_thi_nho_khach_gui_lai(self):
+        self.img.unlink()
+        out = self._call({"slug": "s", "task_id": "sess-1"})
+        self.assertEqual(out["error"], "open failed: FileNotFoundError")
+        self.assertIn("gửi lại ảnh", out["hint"])
+        self.assertIn("không còn trên máy chủ", out["hint"])
+
+    def test_loi_doc_kho_cua_minh_la_loi_he_thong(self):
+        hint = oa_tools._upload_error_hint
+        for err in ("open failed: PermissionError", "path outside media root",
+                    "invalid basename", "not a regular file"):
+            self.assertIn("kỹ thuật", hint(err), err)
+            self.assertIn("ĐỪNG bảo khách gửi lại", hint(err), err)
+
     def test_cac_ca_dac_biet_cu_giu_nguyen(self):
         hint = oa_tools._upload_error_hint
         self.assertIn("format:image", hint("vi_tri.path phải là ô ảnh dạng 'image'"))

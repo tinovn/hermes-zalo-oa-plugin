@@ -445,9 +445,24 @@ _HINT_NO_RECENT = (
     "chủ khởi động lại. Nhờ khách gửi lại ảnh dạng ẢNH (không phải File) rồi gọi lại tool."
 )
 _HINT_BAD_IMAGE = (
-    "Ảnh này không dùng được (error nói rõ: không phải ảnh JPEG/PNG/GIF/WebP hợp lệ, "
-    "hoặc quá lớn kể cả sau khi thu nhỏ). Xin khách một ảnh KHÁC, gửi dạng ẢNH trong "
-    "chat, rồi gọi lại."
+    "Ảnh này không dùng được (error nói rõ: hỏng/bị cắt dữ liệu, không phải ảnh "
+    "JPEG/PNG/GIF/WebP hợp lệ, hoặc quá lớn). Xin khách một ảnh KHÁC, gửi dạng ẢNH "
+    "trong chat, rồi gọi lại."
+)
+_HINT_PHOTO_GONE = (
+    "Ảnh khách gửi không còn trên máy chủ (đã bị dọn khỏi bộ nhớ tạm). Nhờ khách gửi "
+    "lại ảnh vào chat (dạng ẢNH) rồi gọi lại tool này."
+)
+_HINT_OWNER = (
+    "Trang thuộc tài khoản khác: làm đúng hướng dẫn xác thực chủ trang trong error. "
+    "Máy chủ cần BẰNG CHỨNG đăng nhập: gọi lại tool này kèm tham số conv_token — đúng "
+    "chuỗi conv_token con vẫn gửi cho các tool mcp_tino_*. Nếu chưa đăng nhập thì "
+    "auth_start/auth_verify trước. KHÔNG đổi sang slug khác, KHÔNG bảo khách gửi lại ảnh."
+)
+_HINT_WRONG_SLUG = (
+    "Slug có thể SAI hoặc trang không thuộc hội thoại này. Gọi mcp_tino_landing_list "
+    "lấy đúng slug rồi gọi lại. Nếu trang đã có chủ, khách phải auth_start/auth_verify "
+    "trước. KHÔNG tự bịa slug."
 )
 _HINT_INTERNAL = (
     "Lỗi phía máy chủ (cấu hình cầu ảnh hoặc không xác định được hội thoại), KHÔNG do "
@@ -461,32 +476,47 @@ _HINT_RETRY_ONCE = (
 )
 
 
+# Mã ô ảnh của MCP: CHỈ những mã này mới là "chọn lại ô ảnh" (trả o_anh/next_step);
+# mã khác (lỗi web-build, giới hạn lượt…) đi theo bảng gợi ý chung.
+_MA_O_ANH = frozenset({"CHON_O_ANH", "KHONG_PHAI_O_ANH", "KHONG_CO_O_ANH"})
+# Mọi lỗi MCP tới dưới dạng "upload rejected: <message>" — không được coi cả họ
+# đó là slug sai. So khớp trên chữ thường.
+_ANH_HONG = (
+    "không phải ảnh hợp lệ", "bị cắt dữ liệu", "ảnh quá lớn", "base64 không hợp lệ",  # MCP
+    "not a valid image", "image too large",  # cầu, đọc ảnh trong kho media
+)
+_SLUG_SAI = ("not_found", "không tìm thấy", "hội thoại khác")
+_LOI_HE_THONG = (
+    "not configured", "bridge url", "cannot resolve current chat",
+    "path outside media root", "invalid basename", "not a regular file",
+)
+
+
 def _upload_error_hint(err: str) -> str:
     """Chỉ đường để agent tự sửa thay vì đổ tại ảnh của khách. Chuỗi lỗi lấy
-    từ ``oa_landing_bridge`` (``BridgeError``) và lỗi MCP ("upload rejected")."""
+    từ ``oa_landing_bridge`` (``BridgeError``) và lỗi MCP ("upload rejected: …");
+    lỗi cục bộ khớp ĐẦU chuỗi để một thông điệp MCP không bị nhận nhầm."""
+    low = err.lower()
     if err == "slug required":
         return _HINT_SLUG
-    if "MỘT ảnh" in err or "count=1" in err:
+    if err.startswith("vi_tri chỉ gắn MỘT ảnh"):
         return _HINT_ONE_IMAGE
-    if "ô ảnh" in err:
+    if "ô ảnh" in low:
         return ("vi_tri phải trỏ vào một Ô ẢNH của mục: mcp_tino_landing_map(slug, "
                 "index=<mục>) xem các ô format:image rồi gọi lại với đúng path.")
     if err.startswith("vi_tri"):
         return _HINT_VI_TRI
-    if "tài khoản khác" in err or "thuộc tài khoản" in err:
-        return ("Trang đã có chủ nên máy chủ cần BẰNG CHỨNG đăng nhập: gọi lại tool "
-                "này kèm tham số conv_token — đúng chuỗi conv_token con vẫn gửi cho "
-                "các tool mcp_tino_*. Nếu chưa đăng nhập thì auth_start/auth_verify trước.")
-    if "not a valid image" in err or "image too large" in err:
+    if any(n in low for n in _ANH_HONG):
         return _HINT_BAD_IMAGE
-    if "upload rejected" in err or "not_found" in err or "hội thoại khác" in err:
-        return ("Slug có thể SAI hoặc trang không thuộc hội thoại này. Gọi "
-                "mcp_tino_landing_list lấy đúng slug rồi gọi lại. Nếu trang đã "
-                "có chủ, khách phải auth_start/auth_verify trước. KHÔNG tự bịa slug.")
-    if "no recent image" in err:
+    if "tài khoản khác" in low or "thuộc tài khoản" in low:
+        return _HINT_OWNER
+    if any(n in low for n in _SLUG_SAI):
+        return _HINT_WRONG_SLUG
+    if err.startswith("no recent image"):
         return _HINT_NO_RECENT
-    if ("not configured" in err or err.startswith("bridge URL")
-            or "cannot resolve current chat" in err):
+    if err.startswith("open failed: FileNotFoundError"):
+        return _HINT_PHOTO_GONE
+    if err.startswith("open failed") or any(n in low for n in _LOI_HE_THONG):
         return _HINT_INTERNAL
     return _HINT_RETRY_ONCE
 
@@ -520,7 +550,7 @@ def _upload_recent_image(params: Dict[str, Any]) -> Dict[str, Any]:
     except _bridge.BridgeError as e:
         err = str(e)
         details = getattr(e, "details", None) or {}
-        if details.get("code") or details.get("o_anh"):
+        if details.get("o_anh") or details.get("code") in _MA_O_ANH:
             # Ô ảnh chưa rõ/sai (CHON_O_ANH, KHONG_PHAI_O_ANH…): đưa danh sách ô để agent
             # hỏi khách thay ảnh nào; ảnh vẫn còn trong sổ ảnh nên gọi lại được.
             return {"success": False, "error": err, **details,
