@@ -377,5 +377,98 @@ class ToolTest(unittest.TestCase):
             self.assertIsNone(oa_tools._bridge_session_resolver("sess-1"))
 
 
+class GoiYTheoDungLoiTest(unittest.TestCase):
+    """Gợi ý phải khớp lỗi THẬT. Ca production: model gọi tool với tham số rỗng,
+    cầu báo "slug required", gợi ý chung "nhờ khách gửi lại ảnh" làm bot bảo
+    khách gửi lại những tấm ảnh chẳng có gì sai."""
+
+    BLAME_PHOTO = "gửi lại ảnh dạng ẢNH"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.img = Path(self.dir) / "a.jpg"
+        self.img.write_bytes(_JPEG)
+        self.images = [_Rec(self.img)]
+        oa_tools.set_live_adapter(_FakeAdapter(self.dir, self.images))
+        self.addCleanup(oa_tools.clear_live_adapter)
+
+    def _call(self, args, *, chat="123", post=None, env=None):
+        post = post or mock.Mock(return_value={"image_ref": "asset://up-1",
+                                               "image_url": "https://builder/a/up-1"})
+        with mock.patch.dict(os.environ, env or _ENV, clear=False), \
+             mock.patch.object(oa_tools, "resolve_chat_id_from_task", return_value=chat), \
+             mock.patch.object(oa_tools, "_bridge_http_post", post):
+            out = json.loads(oa_tools.handle_upload_recent_image_to_landing(args))
+        self.assertFalse(out["success"])
+        return out
+
+    def test_goi_tool_tham_so_rong_thi_goi_lai_voi_slug_khong_bat_khach_gui_lai(self):
+        out = self._call({"task_id": "sess-1"})
+        self.assertEqual(out["error"], "slug required")
+        self.assertIn("slug", out["hint"])
+        self.assertIn("mcp_tino_landing_list", out["hint"])
+        self.assertIn("giữ nguyên vi_tri", out["hint"])
+        self.assertIn("KHÔNG bảo khách gửi lại", out["hint"])
+        self.assertNotIn(self.BLAME_PHOTO, out["hint"])
+
+    def test_vi_tri_nhieu_anh_thi_goi_lai_count_1(self):
+        out = self._call({"slug": "s", "task_id": "sess-1", "count": 2, "vi_tri": {"index": 1}})
+        self.assertIn("MỘT ảnh", out["error"])
+        self.assertIn("count=1", out["hint"])
+        self.assertNotIn(self.BLAME_PHOTO, out["hint"])
+
+    def test_vi_tri_sai_dang_thi_lay_lai_tu_landing_map(self):
+        out = self._call({"slug": "s", "task_id": "sess-1", "vi_tri": "không phải json"})
+        self.assertIn("landing_map", out["hint"])
+        self.assertNotIn(self.BLAME_PHOTO, out["hint"])
+
+    def test_so_anh_trong_thi_moi_nho_gui_lai_dang_anh(self):
+        self.images.clear()
+        out = self._call({"slug": "s", "task_id": "sess-1"})
+        self.assertIn("no recent image", out["error"])
+        self.assertIn("ẢNH (không phải File)", out["hint"])
+
+    def test_anh_hong_thi_xin_anh_khac(self):
+        self.img.write_bytes(b"day khong phai anh, chi la chu thoi")
+        out = self._call({"slug": "s", "task_id": "sess-1"})
+        self.assertEqual(out["error"], "not a valid image")
+        self.assertIn("ảnh KHÁC", out["hint"])
+        with mock.patch.object(B, "MAX_SOURCE_IMAGE_BYTES", 8):
+            self.img.write_bytes(_JPEG)
+            out = self._call({"slug": "s", "task_id": "sess-1"})
+        self.assertEqual(out["error"], "image too large")
+        self.assertIn("ảnh KHÁC", out["hint"])
+
+    def test_loi_phien_hoac_cau_hinh_la_loi_may_chu(self):
+        cases = (
+            ({"slug": "s", "task_id": "sess-1"}, {"chat": ""}),  # không ra hội thoại
+            ({"slug": "s", "task_id": "sess-1"},
+             {"env": {**_ENV, "TINO_LANDING_BRIDGE_URL": "http://mcp.example/x"}}),
+        )
+        for args, kw in cases:
+            out = self._call(args, **kw)
+            self.assertIn("kỹ thuật", out["hint"], out["error"])
+            self.assertIn("ĐỪNG bảo khách gửi lại", out["hint"])
+            self.assertIn("KHÔNG do ảnh", out["hint"])
+
+    def test_loi_khac_thu_lai_mot_lan_khong_do_tai_anh(self):
+        post = mock.Mock(side_effect=B.BridgeError("transport error: URLError"))
+        out = self._call({"slug": "s", "task_id": "sess-1"}, post=post)
+        self.assertIn("MỘT lần", out["hint"])
+        self.assertIn("KHÔNG đổ lỗi cho ảnh", out["hint"])
+        self.assertNotIn(self.BLAME_PHOTO, out["hint"])
+
+    def test_loi_noi_bo_cung_co_goi_y(self):
+        out = self._call({"slug": "s", "task_id": "sess-1"},
+                         post=mock.Mock(side_effect=ValueError("bất ngờ")))
+        self.assertIn("MỘT lần", out["hint"])
+
+    def test_cac_ca_dac_biet_cu_giu_nguyen(self):
+        hint = oa_tools._upload_error_hint
+        self.assertIn("format:image", hint("vi_tri.path phải là ô ảnh dạng 'image'"))
+        self.assertIn("conv_token", hint("upload rejected: Trang này thuộc tài khoản khác."))
+        self.assertIn("KHÔNG tự bịa slug", hint("upload rejected: not_found"))
+
+
 if __name__ == "__main__":
     unittest.main()
