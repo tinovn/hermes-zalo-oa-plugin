@@ -259,19 +259,20 @@ class OaClient:
         logger.info(f"[zalo-oa] token mới, hết hạn sau {int(expires_in)}s")
         return {"access_token": access, "refresh_token": refresh, "expires_at": expires_at}
 
-    async def access_token(self) -> str:
-        """Token còn hạn (làm mới trước 60s để không gửi bằng token vừa hết)."""
+    async def access_token(self, min_ttl: float = 60) -> str:
+        """Token còn hạn ít nhất ``min_ttl`` giây (mặc định 60s để không gửi bằng token
+        vừa hết); vòng giữ token của adapter gọi với min_ttl lớn để làm mới sớm."""
         stored = self.tokens.load()
         access = stored.get("access_token")
         expires_at = float(stored.get("expires_at") or 0)
-        if access and expires_at - time.time() > 60:
+        if access and expires_at - time.time() > min_ttl:
             return str(access)
         async with self._refresh_lock:
             # Luồng khác có thể vừa refresh xong khi ta đợi khoá.
             stored = self.tokens.load()
             access = stored.get("access_token")
             expires_at = float(stored.get("expires_at") or 0)
-            if access and expires_at - time.time() > 60:
+            if access and expires_at - time.time() > min_ttl:
                 return str(access)
             refresh = stored.get("refresh_token")
             if not refresh:

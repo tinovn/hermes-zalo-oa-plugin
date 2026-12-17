@@ -139,6 +139,22 @@ class AccessTokenTest(unittest.TestCase):
             self.assertEqual(asyncio.run(c.access_token()), "new-acc")
         self.assertEqual(c.tokens.load()["refresh_token"], "new-ref")
 
+    def test_min_ttl_refreshes_early(self):
+        # Vòng giữ token của adapter: token còn 20 phút, gọi min_ttl=1800 phải làm mới sớm;
+        # gọi thường (60s) vẫn dùng token cũ.
+        c = _client(self.dir)
+        c.tokens.save("acc", "ref", oa_client.time.time() + 1200)
+
+        async def fake(fields):
+            c.tokens.save("new-acc", "new-ref", oa_client.time.time() + 90000)
+            return {"access_token": "new-acc", "refresh_token": "new-ref", "expires_at": 0}
+
+        with mock.patch.object(c, "_token_request", side_effect=fake) as m:
+            self.assertEqual(asyncio.run(c.access_token()), "acc")
+            self.assertEqual(asyncio.run(c.access_token(min_ttl=1800)), "new-acc")
+            self.assertEqual(asyncio.run(c.access_token(min_ttl=1800)), "new-acc")
+        self.assertEqual(m.call_count, 1)
+
     def test_missing_refresh_token_raises_auth_error(self):
         c = _client(self.dir)
         with self.assertRaises(OaAuthError):
