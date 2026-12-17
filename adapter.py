@@ -248,6 +248,7 @@ class ZaloOaAdapter(BasePlatformAdapter):
         # Giữ tham chiếu task đang chạy: asyncio chỉ giữ weakref, task không
         # ai cầm có thể bị GC nuốt giữa chừng.
         self._tasks: set = set()
+        self._giu_token: Optional[asyncio.Task] = None
         # Tin cuối của khách + chống báo trùng cho cảnh báo gửi hỏng.
         self._alerts = _alert.AlertLedger()
 
@@ -343,11 +344,31 @@ class ZaloOaAdapter(BasePlatformAdapter):
             )
         except Exception as e:
             logger.error(f"[zalo-oa] gọi getoa lỗi: {e}")
+        if self._giu_token is None or self._giu_token.done():
+            self._giu_token = loop.create_task(self._giu_token_song())
         return True
+
+    async def _giu_token_song(self) -> None:
+        """Làm mới token OA trước khi hết hạn, kể cả khi không ai nhắn OA.
+
+        Token sống 25h và trước đây chỉ được làm mới khi có lời gọi API, nên script cron
+        đọc thẳng oa_tokens.json (nhắc eKYC 09:15) gặp token đã chết ~50% buổi sáng (Zalo
+        -216, 11–12/2026). Chạy trong loop gateway, dùng chung OaClient + khoá refresh:
+        không thêm tiến trình refresh thứ hai (refresh token Zalo chỉ dùng một lần).
+        """
+        while self._loop is not None:
+            try:
+                await self.client.access_token(min_ttl=1800)
+            except Exception as e:
+                logger.warning(f"[zalo-oa] giữ token sống lỗi: {e}")
+            await asyncio.sleep(600)
 
     async def disconnect(self) -> None:
         _tools.clear_live_adapter(self)
         self._loop = None
+        if self._giu_token is not None:
+            self._giu_token.cancel()
+            self._giu_token = None
         if self._server is not None:
             self._server.stop()
             self._server = None
