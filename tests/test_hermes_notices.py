@@ -88,6 +88,31 @@ class Templates(unittest.TestCase):
         m.filter(text)
         self.assertLess(time.time() - t0, 1.0)
 
+    # ── review bảo mật lần 2: không giới hạn độ dài kiểu "không khớp thì cho qua" ──
+    def test_long_placeholder_value_is_still_removed(self):
+        m = hn.build({"gateway.errors.provider": "⚠️ Provider error: {error}"}, {})
+        self.assertEqual(m.filter("⚠️ Provider error: " + "lỗi máy chủ " * 60), (None, True))
+
+    def test_notice_after_long_text_on_the_same_line_is_removed(self):
+        self.assertEqual(self.m.filter("x" * 400 + " ↪ Redirected current run"), (None, False))
+
+    def test_multi_line_value_removed_up_to_the_paragraph_end(self):
+        m = hn.build({"gateway.errors.provider": "⚠️ Provider error: {error}"}, {})
+        msg = "⚠️ Provider error: không kết nối được\nmáy chủ đang bận, dòng hai\n\nDạ căn T3-06-03 còn hàng ạ."
+        self.assertEqual(m.filter(msg), ("Dạ căn T3-06-03 còn hàng ạ.", False))
+
+    def test_repeated_fragments_stay_linear(self):
+        import time
+        m = hn.build({"gateway.x.many": "Alpha {a} bravo {b} charlie {c} delta {d} echo {e} foxtrot"}, {})
+        text = "alpha bravo charlie delta echo " * 20000 + "foxtrot"
+        t0 = time.time()
+        self.assertEqual(m.filter(text), (None, False))
+        self.assertLess(time.time() - t0, 0.5)
+
+    def test_non_string_catalog_value_does_not_disable_the_catalog(self):
+        m = hn.build(dict(CATALOG, **{"gateway.bad": None, "gateway.list": ["x"]}), CONSTANTS)
+        self.assertEqual(m.filter("↪ Redirected current run. I'll adjust using your correction."), (None, False))
+
 
 class FailClosed(unittest.TestCase):
     def setUp(self):
