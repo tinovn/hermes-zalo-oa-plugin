@@ -73,6 +73,40 @@ class Templates(unittest.TestCase):
         for reply in REAL:
             self.assertEqual(self.m.filter(reply), (reply, False), reply)
 
+    # ── review bảo mật 23/12 ──
+    def test_placeholder_value_on_the_notice_line_is_removed_with_it(self):
+        # "{error}" ở cuối câu có thể chứa tiếng Việt: không được giữ lại phần đó như câu trả lời thật.
+        m = hn.build({"gateway.errors.provider": "⚠️ Provider error: {error}"}, {})
+        self.assertEqual(m.filter("⚠️ Provider error: không kết nối được máy chủ"), (None, True))
+        self.assertEqual(self.m.filter("↪ Redirected current run. Dạ em đây ạ"), (None, False))
+
+    def test_long_text_is_filtered_quickly(self):
+        import time
+        m = hn.build({"gateway.x.many": "Alpha {a} bravo {b} charlie {c} delta {d} echo {e} foxtrot"}, {})
+        text = ("Alpha " + "x " * 2000 + "\n") * 25
+        t0 = time.time()
+        m.filter(text)
+        self.assertLess(time.time() - t0, 1.0)
+
+
+class FailClosed(unittest.TestCase):
+    def setUp(self):
+        hn._matcher, hn._built_at = None, 0.0
+
+    def tearDown(self):
+        hn._matcher, hn._built_at = None, 0.0
+
+    def test_broken_hermes_source_keeps_baseline_and_retries(self):
+        from unittest import mock
+        with mock.patch.object(hn, "hermes_sources", side_effect=RuntimeError("locales moved")):
+            m = hn.matcher()
+        self.assertIsNone(m.filter("↪ Redirected current run. I'll adjust using your correction.")[0])
+        self.assertIsNone(m.filter(CONSTANTS["FAILED_TURN_NOTICE"])[0])
+        with mock.patch.object(hn, "hermes_sources", return_value=(CATALOG, CONSTANTS)) as ok, \
+                mock.patch.object(hn.time, "monotonic", return_value=hn._built_at + hn.RETRY_SECONDS + 1):
+            hn.matcher()
+        ok.assert_called_once()  # thử dựng lại, không kẹt ở bộ tối thiểu
+
 
 @unittest.skipUnless(_HAS_HERMES, "cần Hermes (chạy trên VPS / testenv)")
 class WholeHermesSpace(unittest.TestCase):

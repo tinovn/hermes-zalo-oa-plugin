@@ -308,6 +308,9 @@ class ZaloOaAdapter(BasePlatformAdapter):
             logger.error(f"[zalo-oa] thiếu biến môi trường: {', '.join(missing)}")
             return False
 
+        # Dựng bộ chặn câu hệ thống Hermes ngay (lỗi thì log thấy trước khi có khách, không trễ tin đầu).
+        _notices.matcher()
+
         loop = asyncio.get_running_loop()
         # Tool gửi file chạy trong thread pool của Hermes, phải bắc cầu về
         # đúng loop này để dùng chung OaClient (và khoá chống refresh song

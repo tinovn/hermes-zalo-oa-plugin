@@ -350,6 +350,11 @@ class OutboundTest(AdapterTestBase):
         self.assertNotIn("request", sent)
         self.assertIn("nhắn lại", sent)
 
+    def test_connect_builds_notice_blocker_before_traffic(self):
+        with mock.patch.object(A._notices, "matcher") as m:
+            asyncio.run(self.bot.connect())
+        m.assert_called()
+
     def test_real_reply_unchanged_with_notice_blocker(self):
         self._open_window()
         self._with_hermes_notices()
