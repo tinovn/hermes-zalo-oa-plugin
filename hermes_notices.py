@@ -10,7 +10,7 @@ Module này sinh tập mẫu từ CHÍNH bản Hermes đang chạy, không gõ t
   * mọi hằng chuỗi của ``agent.turn_failure_copy`` (câu báo lỗi viết cứng).
 Mỗi câu thành các mảnh chữ cố định theo thứ tự (``{placeholder}`` là khoảng trống không giới hạn); khớp bằng
 ``str.find`` lần lượt trên bản chữ thường/gộp khoảng trắng — tuyến tính, không có kiểu "dài quá thì cho qua".
-Khớp thì xoá các dòng chứa câu, hoặc tới hết đoạn văn nếu câu mở đầu/kết thúc bằng placeholder. Câu có dưới
+Khớp thì xoá các dòng chứa câu; câu mở đầu/kết thúc bằng placeholder thì xoá từ đầu tin / tới hết tin. Câu có dưới
 ``MIN_LETTERS`` chữ cái Latin bị bỏ qua (dễ bắt nhầm câu thật); câu toàn placeholder (``{head}{detail}{tail}``)
 được bắt qua từng mảnh của nó.
 
@@ -91,8 +91,8 @@ class Template:
     key: str
     resend: bool
     fragments: Tuple[str, ...]
-    lead: bool   # câu mở đầu bằng placeholder → xoá ngược về đầu đoạn
-    trail: bool  # câu kết thúc bằng placeholder → xoá tới hết đoạn (giá trị có thể nhiều dòng)
+    lead: bool   # câu mở đầu bằng placeholder → xoá từ ĐẦU TIN (giá trị không có ranh giới tin cậy)
+    trail: bool  # câu kết thúc bằng placeholder → xoá tới HẾT TIN (giá trị có thể nhiều dòng, cả dòng trống)
 
     @property
     def anchor(self) -> str:
@@ -121,15 +121,10 @@ def _span(tpl: Template, norm: str) -> Optional[Tuple[int, int]]:
 
 
 def _region(text: str, tpl: Template, start: int, end: int) -> Tuple[int, int]:
-    """Đoạn cần xoá trong tin gốc: các dòng chứa câu; placeholder đầu/cuối câu → tới đầu/cuối đoạn văn."""
-    if tpl.lead:
-        cut = text.rfind("\n\n", 0, start)
-        start = 0 if cut < 0 else cut + 2
-    else:
-        start = text.rfind("\n", 0, start) + 1
+    """Đoạn cần xoá trong tin gốc: các dòng chứa câu; placeholder đầu/cuối câu → từ đầu tin / tới hết tin."""
+    start = 0 if tpl.lead else text.rfind("\n", 0, start) + 1
     if tpl.trail:
-        cut = text.find("\n\n", end)
-        end = len(text) if cut < 0 else cut
+        end = len(text)
     else:
         cut = text.find("\n", end)
         end = len(text) if cut < 0 else cut
@@ -162,6 +157,8 @@ class NoticeMatcher:
         if not hits:
             return text, False
         resend = any(t.resend for t in hits)
+        if len(hits) >= self.MAX_HITS:  # chạm trần: không gửi phần đã xoá dở
+            return None, resend
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
         if cleaned and _VN_RE.search(cleaned):
             return cleaned, False

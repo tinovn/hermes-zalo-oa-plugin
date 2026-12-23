@@ -96,10 +96,17 @@ class Templates(unittest.TestCase):
     def test_notice_after_long_text_on_the_same_line_is_removed(self):
         self.assertEqual(self.m.filter("x" * 400 + " ↪ Redirected current run"), (None, False))
 
-    def test_multi_line_value_removed_up_to_the_paragraph_end(self):
+    def test_trailing_placeholder_removes_to_the_end_of_the_message(self):
+        # Review lần 3: giá trị có thể chứa cả dòng trống → không có ranh giới tin cậy, bỏ tới hết tin.
         m = hn.build({"gateway.errors.provider": "⚠️ Provider error: {error}"}, {})
-        msg = "⚠️ Provider error: không kết nối được\nmáy chủ đang bận, dòng hai\n\nDạ căn T3-06-03 còn hàng ạ."
+        msg = "⚠️ Provider error: không kết nối được\n\nmáy chủ đang bận, đoạn hai có dấu tiếng Việt"
+        self.assertEqual(m.filter(msg), (None, True))
+        msg = "Dạ căn T3-06-03 còn hàng ạ.\n⚠️ Provider error: lỗi"
         self.assertEqual(m.filter(msg), ("Dạ căn T3-06-03 còn hàng ạ.", False))
+
+    def test_too_many_notices_drops_the_whole_message(self):
+        msg = "\n".join(["↪ Redirected current run"] * (hn.NoticeMatcher.MAX_HITS + 5) + ["Dạ em đây ạ"])
+        self.assertEqual(self.m.filter(msg), (None, False))
 
     def test_repeated_fragments_stay_linear(self):
         import time
