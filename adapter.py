@@ -52,6 +52,7 @@ try:  # pragma: no cover - phụ thuộc cách nạp
     from . import oa_tools as _tools
     from . import oa_send_alert as _alert
     from . import outbound_scrub as _scrub
+    from . import hermes_notices as _notices
     from .oa_window import ConsultationWindow
 except Exception:  # pragma: no cover
     import importlib.util as _ilu
@@ -71,6 +72,7 @@ except Exception:  # pragma: no cover
     _media = _load("zalo_oa_media", "oa_media.py")
     _hook = _load("zalo_oa_webhook", "oa_webhook.py")
     _scrub = _load("zalo_oa_outbound_scrub", "outbound_scrub.py")
+    _notices = _load("zalo_oa_hermes_notices", "hermes_notices.py")
     _tools = _load("zalo_oa_tools", "oa_tools.py")
     _alert = _load("zalo_oa_send_alert", "oa_send_alert.py")
     ConsultationWindow = _load("zalo_oa_window", "oa_window.py").ConsultationWindow
@@ -599,10 +601,20 @@ class ZaloOaAdapter(BasePlatformAdapter):
         if not content or not content.strip():
             return SendResult(success=False, error="empty content")
 
+        is_owner = self._is_owner_chat(chat_id)
+        # Câu hệ thống của Hermes (tin báo bận, báo lỗi lượt, lệnh…): bộ mẫu sinh từ chính bản Hermes đang
+        # chạy (hermes_notices.py), chặn TRƯỚC khi đổi markdown để còn khớp nguyên văn. Tin báo "chưa xử lý"
+        # → một câu tiếng Việt mời nhắn lại; tin khác → bỏ.
+        if not is_owner:
+            kept, resend = _notices.matcher().filter(content)
+            if kept is None and not resend:
+                logger.info("[zalo-oa] bỏ câu hệ thống Hermes trước khi tới khách")
+                return SendResult(success=True, raw_response={"dropped": "hermes_notice"})
+            content = _persona_notice("recovery", _msgfilter.RECOVERY_NOTICE) if kept is None else kept
+
         # Zalo không render markdown — đổi về text thuần cho MỌI chat.
         content = _scrub.zalo_plaintext(content)
 
-        is_owner = self._is_owner_chat(chat_id)
         decision = _classify_outbound(content, is_owner=is_owner)
         if decision.action == _FilterAction.DROP_OPERATIONAL:
             logger.info("[zalo-oa] bỏ tin vận hành nội bộ (%s)", ",".join(decision.categories))

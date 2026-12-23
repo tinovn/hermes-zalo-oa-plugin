@@ -323,6 +323,39 @@ class OutboundTest(AdapterTestBase):
     def _open_window(self):
         self.bot.window.mark_inbound(USER)
 
+    def _with_hermes_notices(self):
+        # Mẫu như catalog Hermes thật; máy dev không có Hermes nên dựng từ vài câu.
+        m = A._notices.build(
+            {"gateway.busy.redirected_head": "↪ Redirected current run",
+             "gateway.busy.redirected_tail": ". I'll adjust using your correction."},
+            {"FAILED_TURN_NOTICE": "Your request was not processed. Send it again if you still want me to carry it out."})
+        patcher = mock.patch.object(A._notices, "matcher", return_value=m)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_hermes_busy_notice_never_reaches_customer(self):
+        # Palm City 23/12: "↪ Redirected current run. I'll adjust using your correction." lọt tới khách OA.
+        self._open_window()
+        self._with_hermes_notices()
+        r = asyncio.run(self.bot.send(USER, "↪ Redirected current run. I'll adjust using your correction."))
+        self.assertTrue(r.success)
+        self.assertEqual(self.client.texts, [])
+
+    def test_hermes_failed_turn_notice_becomes_vietnamese(self):
+        self._open_window()
+        self._with_hermes_notices()
+        asyncio.run(self.bot.send(USER, "Your request was not processed. Send it again if you still want me to carry it out."))
+        self.assertEqual(len(self.client.texts), 1)
+        sent = self.client.texts[0][1]
+        self.assertNotIn("request", sent)
+        self.assertIn("nhắn lại", sent)
+
+    def test_real_reply_unchanged_with_notice_blocker(self):
+        self._open_window()
+        self._with_hermes_notices()
+        asyncio.run(self.bot.send(USER, "dạ còn hàng ạ"))
+        self.assertEqual(self.client.texts[0][1], "dạ còn hàng ạ")
+
     def test_blocked_when_no_interaction_recorded(self):
         r = asyncio.run(self.bot.send(USER, "chào anh"))
         self.assertFalse(r.success)
