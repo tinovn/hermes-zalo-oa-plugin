@@ -84,6 +84,17 @@ Vào OA Manager trả lời tay cho khách.
 
 ---
 
+## Câu hệ thống của Hermes không bao giờ tới khách
+
+Tin báo bận ("↪ Redirected current run…", "⚡ Interrupting current task…"), báo lỗi lượt ("Your request was not
+processed…"), trả lời lệnh… là câu tiếng Anh của Hermes, không phải câu trả lời của bot. `hermes_notices.py` dựng
+bộ mẫu từ CHÍNH bản Hermes đang chạy — mọi câu trong `locales/en.yaml` (+ ngôn ngữ đang bật) thuộc các nhóm có thể
+ra chat, và mọi hằng chuỗi của `agent/turn_failure_copy.py` — nên nâng cấp Hermes không cần sửa regex. Trong
+`send()` (chat không phải chủ OA): phần khớp mẫu bị xoá; còn câu trả lời tiếng Việt thì gửi phần đó, không còn gì
+thì bỏ tin, riêng tin báo "chưa xử lý" thay bằng câu tiếng Việt mời nhắn lại (`notices.recovery` trong persona).
+Câu dưới 12 chữ cái Latin không vào bộ mẫu để không bắt nhầm câu thật. Test `tests/test_hermes_notices.py`
+quét toàn bộ catalog của bản Hermes cài trên máy (chạy trên VPS/testenv).
+
 ## Ảnh khách gửi → đưa lên landing
 
 Khách gửi ảnh trong chat OA rồi bảo "cho ảnh này lên web": agent gọi
@@ -198,6 +209,7 @@ oa_tools.py      — tool cho agent: gửi file/ảnh ra, đưa ảnh khách g�
 oa_send_alert.py — báo người trực khi trả lời khách gửi hỏng hẳn
 oa_landing_bridge.py — cầu ảnh → landing (đọc file an toàn, thu nhỏ, upload)
 outbound_scrub.py — chặn rò rỉ vận hành/tên model ra khách, markdown → plain
+hermes_notices.py — chặn MỌI câu hệ thống của Hermes (sinh mẫu từ catalog + câu báo lỗi của bản Hermes đang chạy)
 message_filtering.py, image_resize.py  — dùng chung với plugin Zalo cá nhân
 ```
 
